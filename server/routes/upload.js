@@ -1,64 +1,230 @@
+
 const express = require("express");
 const multer = require("multer");
-const { loadPDF, splitDocuments, storeChunks } = require("../services/rag");
+const fs = require("fs");
+const path = require("path");
+const { randomUUID } = require("crypto");
+
+const {
+  loadPDF,
+  splitDocuments,
+  storeChunks,
+} = require("../services/rag");
+
 const Document = require("../models/Document");
 const Chat = require("../models/Chat");
 
 const router = express.Router();
 
-// Multer storage config
+// Maximum PDF size: 10 MB
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
+// Maximum documents per user
+const MAX_DOCUMENTS = 10;
+
+// Ensure uploads directory exists
+const uploadDirectory = path.join(process.cwd(), "uploads");
+
+fs.mkdirSync(uploadDirectory, { recursive: true });
+
+// Safely delete a temporary uploaded file
+async function removeUploadedFile(filePath) {
+  if (!filePath) return;
+
+  try {
+    await fs.promises.unlink(filePath);
+    console.log("🗑️ Temporary PDF deleted");
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      console.error("Failed to delete temporary PDF:", error);
+    }
+  }
+}
+
+// Multer storage configuration
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, "uploads/");
+    cb(null, uploadDirectory);
   },
+
   filename: (req, file, cb) => {
-    const uniqueName = Date.now() + "-" + file.originalname;
-    cb(null, uniqueName);
+    cb(null, `${randomUUID()}.pdf`);
   },
 });
 
-const upload = multer({ storage });
+// Validate PDF extension and MIME type
+const fileFilter = (req, file, cb) => {
+  const extension = path.extname(file.originalname).toLowerCase();
 
-// Upload route
-router.post("/", upload.single("pdf"), async (req, res) => {
+  if (
+    extension !== ".pdf" ||
+    file.mimetype !== "application/pdf"
+  ) {
+    const error = new Error("Only PDF files are allowed.");
+    error.code = "INVALID_FILE_TYPE";
+
+    return cb(error);
+  }
+
+  cb(null, true);
+};
+
+// Configure Multer
+const upload = multer({
+  storage,
+  fileFilter,
+  limits: {
+    fileSize: MAX_FILE_SIZE,
+    files: 1,
+  },
+});
+
+// PDF upload route
+router.post("/", async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: "No file uploaded" });
+    // STEP 0 — Check the user's document limit BEFORE uploading
+    console.log("🔍 Checking user's document count...");
+
+    const documentCount = await Document.countDocuments({
+      clerkUserId: req.clerkUserId,
+    });
+
+    console.log(`📚 Current documents: ${documentCount}/${MAX_DOCUMENTS}`);
+
+    if (documentCount >= MAX_DOCUMENTS) {
+      return res.status(429).json({
+        error: "Document limit reached.",
+        message:
+          "You can store a maximum of 10 documents in your library. Please delete a document before uploading another.",
+        limit: MAX_DOCUMENTS,
+        currentCount: documentCount,
+      });
     }
 
-const docs = await loadPDF(req.file.path);
+    // Continue with Multer only if the user has an available slot
+    upload.single("pdf")(req, res, async (uploadError) => {
 
-const chunks = await splitDocuments(docs);
+      // Handle Multer errors
+      if (uploadError) {
+        await removeUploadedFile(req.file?.path);
 
-// 1. Create document in MongoDB first to get the _id
-const savedDoc = await Document.create({
-  clerkUserId: req.body.clerkUserId || "guest_user",
-  fileName: req.file.originalname,
-  pages: docs.length,
-});
+        if (uploadError.code === "LIMIT_FILE_SIZE") {
+          return res.status(413).json({
+            error: "PDF file is too large.",
+            message: "Maximum allowed PDF size is 10 MB.",
+            maxSize: "10 MB",
+          });
+        }
 
-// 2. Pass savedDoc._id into storeChunks
-await storeChunks(chunks, savedDoc._id);
+        if (uploadError.code === "INVALID_FILE_TYPE") {
+          return res.status(400).json({
+            error: uploadError.message,
+          });
+        }
 
-console.log("Pages:", docs.length);
-console.log("Chunks:", chunks.length);
-console.log("Stored in Qdrant!");
+        return res.status(400).json({
+          error: "File upload failed.",
+          message: "Please check the uploaded file and try again.",
+        });
+      }
 
-await Chat.create({
-  documentId: savedDoc._id,
-  messages: [],
-});
+      if (!req.file) {
+        return res.status(400).json({
+          error: "No PDF file uploaded.",
+        });
+      }
 
-console.log("Saved to MongoDB ✅:", savedDoc);
-res.json({
-  message: "PDF processed successfully",
-  documentId: savedDoc._id,
-  pages: docs.length,
-  chunks: chunks.length,
-});
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Upload failed" });
+      try {
+        console.log("🚀 UPLOAD REQUEST");
+        console.log("File:", req.file.originalname);
+        console.log("Size:", req.file.size);
+
+        // Verify the actual PDF signature
+        const fileBuffer = await fs.promises.readFile(req.file.path);
+        const signature = fileBuffer.subarray(0, 5).toString();
+
+        if (signature !== "%PDF-") {
+          return res.status(400).json({
+            error: "Invalid PDF file.",
+            message: "The uploaded file is not a valid PDF.",
+          });
+        }
+
+        // STEP 1 — Load PDF
+        console.log("📖 Loading PDF...");
+
+        const docs = await loadPDF(req.file.path);
+
+        console.log("✅ PDF loaded");
+        console.log("Pages:", docs.length);
+
+        // STEP 2 — Split documents
+        console.log("✂️ Splitting documents...");
+
+        const chunks = await splitDocuments(docs);
+
+        console.log("✅ Documents split");
+        console.log("Chunks:", chunks.length);
+
+        // STEP 3 — Save document metadata in MongoDB
+        console.log("💾 Creating MongoDB document...");
+
+        const savedDoc = await Document.create({
+          clerkUserId: req.clerkUserId,
+          fileName: req.file.originalname,
+          pages: docs.length,
+        });
+
+        console.log("✅ MongoDB document created");
+        console.log("Document ID:", savedDoc._id);
+
+        // STEP 4 — Store chunks in Qdrant
+        console.log("🔵 Storing chunks in Qdrant...");
+
+        await storeChunks(chunks, savedDoc._id);
+
+        console.log("✅ Stored in Qdrant");
+
+        // STEP 5 — Create chat
+        console.log("💬 Creating chat...");
+
+        await Chat.create({
+          documentId: savedDoc._id,
+          messages: [],
+        });
+
+        console.log("✅ Chat created");
+
+        // STEP 6 — Return response
+        return res.json({
+          message: "PDF processed successfully",
+          documentId: savedDoc._id,
+          pages: docs.length,
+          chunks: chunks.length,
+        });
+
+      } catch (error) {
+        console.error("🔥 UPLOAD ERROR:", error);
+
+        return res.status(500).json({
+          error: "Upload failed",
+          message: "Something went wrong while processing your PDF.",
+        });
+
+      } finally {
+        // Delete the temporary PDF after processing,
+        // whether the operation succeeds or fails.
+        await removeUploadedFile(req.file?.path);
+      }
+    });
+
+  } catch (error) {
+    console.error("🔥 DOCUMENT COUNT CHECK ERROR:", error);
+
+    return res.status(500).json({
+      error: "Unable to check document limit.",
+      message: "Something went wrong. Please try again.",
+    });
   }
 });
 

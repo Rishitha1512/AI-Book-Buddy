@@ -1,14 +1,12 @@
+
 const { PDFLoader } = require("@langchain/community/document_loaders/fs/pdf");
 const { CharacterTextSplitter } = require("@langchain/textsplitters");
-const { getVectorStore } = require("../config/qdrant");
+const { getVectorStore, client } = require("../config/qdrant");
 const { generateAnswer } = require("../config/gemini");
 
 // Function to load a PDF
 const loadPDF = async (filePath) => {
-  // Create loader
   const loader = new PDFLoader(filePath);
-
-  // Read the PDF
   const docs = await loader.load();
 
   return docs;
@@ -34,12 +32,32 @@ const storeChunks = async (chunks, documentId) => {
       ...chunk.metadata,
       documentId: documentId.toString(),
     };
+
     return chunk;
   });
 
   await vectorStore.addDocuments(chunksWithMetadata);
 
   return chunks.length;
+};
+
+// Delete all Qdrant chunks belonging to one document
+const deleteDocumentChunks = async (documentId) => {
+  await client.delete("books", {
+    filter: {
+      must: [
+        {
+          key: "metadata.documentId",
+          match: {
+            value: documentId.toString(),
+          },
+        },
+      ],
+    },
+    wait: true,
+  });
+
+  console.log(`Deleted Qdrant chunks for document: ${documentId}`);
 };
 
 const retrieveChunks = async (question, documentId) => {
@@ -53,7 +71,9 @@ const retrieveChunks = async (question, documentId) => {
           must: [
             {
               key: "metadata.documentId",
-              match: { value: documentId.toString() },
+              match: {
+                value: documentId.toString(),
+              },
             },
           ],
         }
@@ -65,32 +85,53 @@ const retrieveChunks = async (question, documentId) => {
   return docs;
 };
 
-const askQuestion = async (question, documentId) => {
-  // 1. Retrieve relevant chunks for THIS specific document
-  const docs = await retrieveChunks(question, documentId);
+const askQuestion = async (
+  question,
+  documentId,
+  history = []
+) => {
+  // 1. Build a search query using recent conversation
+  const recentHistory = history
+    .slice(-4)
+    .map((msg) => `${msg.role}: ${msg.content}`)
+    .join("\n");
 
-  // 2. Combine all retrieved text
+  const retrievalQuery = recentHistory
+    ? `Conversation so far:\n${recentHistory}\n\nCurrent question: ${question}`
+    : question;
+
+  // 2. Retrieve relevant chunks from THIS document
+  const docs = await retrieveChunks(
+    retrievalQuery,
+    documentId
+  );
+
+  // 3. Combine the retrieved PDF text
   const context = docs
     .map((doc) => doc.pageContent)
     .join("\n\n");
 
-  // 3. Ask Gemini
-  const answer = await generateAnswer(context, question);
-  // 4. Build citations from retrieved chunks
-const citations = docs.map((doc) => {
-  const page = doc.metadata?.loc?.pageNumber ?? 1;
+  // 4. Generate an answer using PDF context + conversation history
+  const answer = await generateAnswer(
+    context,
+    question,
+    history
+  );
 
-  // First 150 characters of the retrieved chunk
-  const preview =
-    doc.pageContent.length > 150
-      ? doc.pageContent.slice(0, 150) + "..."
-      : doc.pageContent;
+  // 5. Create citations
+  const citations = docs.map((doc) => {
+    const page = doc.metadata?.loc?.pageNumber ?? 1;
 
-  return {
-    page,
-    preview,
-  };
-});
+    const preview =
+      doc.pageContent.length > 150
+        ? doc.pageContent.slice(0, 150) + "..."
+        : doc.pageContent;
+
+    return {
+      page,
+      preview,
+    };
+  });
 
   return {
     answer,
@@ -102,6 +143,7 @@ module.exports = {
   loadPDF,
   splitDocuments,
   storeChunks,
+  deleteDocumentChunks,
   retrieveChunks,
   askQuestion,
 };
