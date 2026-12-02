@@ -44,8 +44,9 @@ Display answer with source citations
   - File name
   - Upload date
   - Number of pages
-
 - Open any previous document and continue working instantly
+- Delete uploaded documents from the personal library
+- Deleting a document also removes its associated chat history and Qdrant vector embeddings
 
 ---
 
@@ -100,7 +101,19 @@ This allows users to verify answers directly from the original PDF.
 - Extract text automatically
 - Split large documents into searchable chunks
 - Generate embeddings for efficient retrieval
+- Maximum allowed PDF upload size: 10 MB.
+- Each user can store a maximum of 10 documents in their library
+- Uploads are blocked when the document limit is reached
+- Deleting a document frees up a slot for another upload
 
+## Chat Usage Limits
+
+- Each authenticated user can send up to 10 chat messages per hour.
+- The limit applies across the user's documents.
+- Further messages are temporarily blocked after reaching the limit.
+- The backend returns an HTTP 429 Too Many Requests response.
+- The frontend displays a chat-limit notification and countdown timer.
+- Chat input is disabled until the waiting period expires.
 ---
 
 # Tech Stack
@@ -294,6 +307,10 @@ Show Answer + Citations
 
 Uploads a PDF document, extracts its content, creates embeddings, stores vectors in Qdrant, and saves document metadata.
 
+**Upload Restrictions:**
+- Maximum PDF size: 10 MB
+- Maximum 10 documents per authenticated user
+- Returns HTTP 429 when the document limit is reached
 ---
 
 ## Chat With Document
@@ -326,6 +343,18 @@ Retrieves information about a specific uploaded document.
 
 Retrieves previous conversations associated with a specific document.
 
+## Delete Document
+
+### DELETE `/documents/:documentId`
+
+Deletes a document belonging to the authenticated user.
+
+The deletion also removes:
+- Associated Qdrant vector embeddings
+- Document chat history
+- Document metadata from MongoDB
+
+Returns a success response when the document is deleted.
 
 ![alt text](image-1.png)
 
