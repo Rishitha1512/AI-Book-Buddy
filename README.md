@@ -16,22 +16,25 @@ The application follows a **Retrieval-Augmented Generation (RAG) pipeline**:
 
 ```
 User uploads PDF
-        ↓
+       ↓
+Multer validates and temporarily stores PDF
+       ↓
+Upload original PDF to AWS S3
+       ↓
 PDF text extraction
-        ↓
+       ↓
 Text splitting into chunks
-        ↓
+       ↓
 Generate vector embeddings
-        ↓
+       ↓
 Store embeddings in Qdrant Vector Database
-        ↓
+       ↓
 Retrieve relevant document chunks
-        ↓
+       ↓
 Google Gemini generates contextual response
-        ↓
+       ↓
 Display answer with source citations
 ```
-
 ---
 
 # Features
@@ -106,6 +109,17 @@ This allows users to verify answers directly from the original PDF.
 - Uploads are blocked when the document limit is reached
 - Deleting a document frees up a slot for another upload
 
+## Cloud PDF Storage (AWS S3)
+
+- Original uploaded PDF files are stored in Amazon S3.
+- Uses a private S3 bucket with Block Public Access enabled.
+- Integrates AWS SDK for JavaScript v3 for S3 operations.
+- Each uploaded PDF is stored under a user-specific folder.
+- MongoDB stores the corresponding S3 object key alongside document metadata.
+- Temporary local PDF files are deleted after processing.
+- Deleting a document also removes its original PDF from S3.
+- AWS IAM policies restrict application access to the required S3 operations.
+
 ## Chat Usage Limits
 
 - Each authenticated user can send up to 10 chat messages per hour.
@@ -149,12 +163,19 @@ This allows users to verify answers directly from the original PDF.
 
 ## Storage
 
-- MongoDB
+- **MongoDB**
   - Document metadata
   - User document relationships
   - Chat history
+  - S3 object keys
 
-- Qdrant
+- **Amazon S3**
+  - Original PDF file storage
+  - Private cloud object storage
+  - User-specific object organization
+  - PDF deletion when documents are removed
+
+- **Qdrant**
   - Vector embeddings
   - Semantic document search
 
@@ -167,6 +188,9 @@ Frontend:
 
 Backend:
 - Render
+
+Cloud Storage:
+- Amazon Web Services (AWS S3)
 
 ---
 
@@ -215,11 +239,25 @@ PORT=5000
 GOOGLE_API_KEY=your_gemini_api_key
 
 QDRANT_URL=your_qdrant_url
-
 QDRANT_API_KEY=your_qdrant_api_key
 
 MONGO_URI=your_mongodb_connection_string
+
+AWS_ACCESS_KEY_ID=your_aws_access_key_id
+AWS_SECRET_ACCESS_KEY=your_aws_secret_access_key
+AWS_REGION=ap-south-1
+AWS_S3_BUCKET_NAME=your_s3_bucket_name
 ```
+**AWS S3 Configuration**
+
+To enable PDF cloud storage:
+
+1. Create an AWS account and an S3 bucket.
+2. Configure an IAM user or another AWS identity with the required S3 permissions.
+3. Provide the AWS credentials and bucket configuration in the backend `.env` file.
+4. Keep AWS credentials private and never commit them to GitHub.
+
+The application uses Amazon S3 to store original PDF files, while MongoDB stores document metadata and S3 object keys.
 
 Start backend:
 
@@ -350,6 +388,7 @@ Retrieves previous conversations associated with a specific document.
 Deletes a document belonging to the authenticated user.
 
 The deletion also removes:
+- Original PDF file from Amazon S3
 - Associated Qdrant vector embeddings
 - Document chat history
 - Document metadata from MongoDB
