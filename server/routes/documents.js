@@ -5,6 +5,12 @@ const Document = require("../models/Document");
 const Chat = require("../models/Chat");
 const { deleteDocumentChunks } = require("../services/rag");
 
+const {
+  DeleteObjectCommand,
+} = require("@aws-sdk/client-s3");
+
+const { s3Client, bucketName } = require("../config/s3");
+
 const router = express.Router();
 
 // 1. Get all documents belonging to the authenticated user
@@ -82,15 +88,27 @@ router.delete("/:documentId", async (req, res) => {
       });
     }
 
-    // STEP 1: Delete the document's vectors from Qdrant
+    // STEP 1: Delete original PDF from S3
+    if (document.s3Key) {
+      await s3Client.send(
+        new DeleteObjectCommand({
+          Bucket: bucketName,
+          Key: document.s3Key,
+        })
+      );
+
+      console.log("Deleted PDF from S3:", document.s3Key);
+    }
+
+    // STEP 2: Delete document vectors from Qdrant
     await deleteDocumentChunks(document._id);
 
-    // STEP 2: Delete its chat history from MongoDB
+    // STEP 3: Delete chat history from MongoDB
     await Chat.deleteOne({
       documentId: document._id,
     });
 
-    // STEP 3: Delete document metadata from MongoDB
+    // STEP 4: Delete document metadata from MongoDB
     await document.deleteOne();
 
     console.log(`Document deleted: ${document._id}`);

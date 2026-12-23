@@ -16,6 +16,12 @@ const documentSchema = new mongoose.Schema({
     default: 0,
   },
 
+  // S3 object key for the original PDF
+  s3Key: {
+    type: String,
+    default: null,
+  },
+
   uploadedAt: {
     type: Date,
     default: Date.now,
