@@ -1,4 +1,3 @@
-
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
@@ -6,9 +5,17 @@ const path = require("path");
 const { randomUUID } = require("crypto");
 
 const {
+  PutObjectCommand,
+  DeleteObjectCommand,
+} = require("@aws-sdk/client-s3");
+
+const { s3Client, bucketName } = require("../config/s3");
+
+const {
   loadPDF,
   splitDocuments,
   storeChunks,
+  deleteDocumentChunks,
 } = require("../services/rag");
 
 const Document = require("../models/Document");
@@ -38,6 +45,24 @@ async function removeUploadedFile(filePath) {
     if (error.code !== "ENOENT") {
       console.error("Failed to delete temporary PDF:", error);
     }
+  }
+}
+
+// Delete an S3 object
+async function removeS3File(key) {
+  if (!key) return;
+
+  try {
+    await s3Client.send(
+      new DeleteObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+      })
+    );
+
+    console.log("🗑️ S3 PDF deleted:", key);
+  } catch (error) {
+    console.error("Failed to delete S3 PDF:", error);
   }
 }
 
@@ -134,13 +159,19 @@ router.post("/", async (req, res) => {
         });
       }
 
+      // Track resources so we can clean them up if processing fails
+      let uploadedS3Key = null;
+      let savedDoc = null;
+
       try {
         console.log("🚀 UPLOAD REQUEST");
         console.log("File:", req.file.originalname);
         console.log("Size:", req.file.size);
 
-        // Verify the actual PDF signature
+        // Read the temporary local file
         const fileBuffer = await fs.promises.readFile(req.file.path);
+
+        // Verify the actual PDF signature
         const signature = fileBuffer.subarray(0, 5).toString();
 
         if (signature !== "%PDF-") {
@@ -150,7 +181,26 @@ router.post("/", async (req, res) => {
           });
         }
 
-        // STEP 1 — Load PDF
+        // STEP 1 — Upload original PDF to AWS S3
+        console.log("☁️ Uploading PDF to AWS S3...");
+
+        const s3Key = `users/${req.clerkUserId}/${randomUUID()}.pdf`;
+
+        await s3Client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: s3Key,
+            Body: fileBuffer,
+            ContentType: "application/pdf",
+          })
+        );
+
+        uploadedS3Key = s3Key;
+
+        console.log("✅ PDF uploaded to S3");
+        console.log("S3 object key:", s3Key);
+
+        // STEP 2 — Load PDF using the temporary local file
         console.log("📖 Loading PDF...");
 
         const docs = await loadPDF(req.file.path);
@@ -158,7 +208,7 @@ router.post("/", async (req, res) => {
         console.log("✅ PDF loaded");
         console.log("Pages:", docs.length);
 
-        // STEP 2 — Split documents
+        // STEP 3 — Split documents
         console.log("✂️ Splitting documents...");
 
         const chunks = await splitDocuments(docs);
@@ -166,26 +216,27 @@ router.post("/", async (req, res) => {
         console.log("✅ Documents split");
         console.log("Chunks:", chunks.length);
 
-        // STEP 3 — Save document metadata in MongoDB
+        // STEP 4 — Save document metadata and S3 key in MongoDB
         console.log("💾 Creating MongoDB document...");
 
-        const savedDoc = await Document.create({
+        savedDoc = await Document.create({
           clerkUserId: req.clerkUserId,
           fileName: req.file.originalname,
           pages: docs.length,
+          s3Key: uploadedS3Key,
         });
 
         console.log("✅ MongoDB document created");
         console.log("Document ID:", savedDoc._id);
 
-        // STEP 4 — Store chunks in Qdrant
+        // STEP 5 — Store chunks in Qdrant
         console.log("🔵 Storing chunks in Qdrant...");
 
         await storeChunks(chunks, savedDoc._id);
 
         console.log("✅ Stored in Qdrant");
 
-        // STEP 5 — Create chat
+        // STEP 6 — Create chat
         console.log("💬 Creating chat...");
 
         await Chat.create({
@@ -195,7 +246,7 @@ router.post("/", async (req, res) => {
 
         console.log("✅ Chat created");
 
-        // STEP 6 — Return response
+        // STEP 7 — Return response
         return res.json({
           message: "PDF processed successfully",
           documentId: savedDoc._id,
@@ -206,14 +257,40 @@ router.post("/", async (req, res) => {
       } catch (error) {
         console.error("🔥 UPLOAD ERROR:", error);
 
+        // CLEANUP — Remove resources created during this upload
+        if (savedDoc) {
+          try {
+            await Chat.deleteOne({
+              documentId: savedDoc._id,
+            });
+          } catch (cleanupError) {
+            console.error("Failed to clean up chat:", cleanupError);
+          }
+
+          try {
+            await deleteDocumentChunks(savedDoc._id);
+          } catch (cleanupError) {
+            console.error("Failed to clean up Qdrant chunks:", cleanupError);
+          }
+
+          try {
+            await Document.deleteOne({
+              _id: savedDoc._id,
+            });
+          } catch (cleanupError) {
+            console.error("Failed to clean up MongoDB document:", cleanupError);
+          }
+        }
+
+        await removeS3File(uploadedS3Key);
+
         return res.status(500).json({
           error: "Upload failed",
           message: "Something went wrong while processing your PDF.",
         });
 
       } finally {
-        // Delete the temporary PDF after processing,
-        // whether the operation succeeds or fails.
+        // Always delete the temporary local PDF
         await removeUploadedFile(req.file?.path);
       }
     });
